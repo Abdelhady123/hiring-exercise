@@ -94,3 +94,53 @@ def test_the_service_works_after_the_repair(client):
 
 def test_repair_on_an_empty_database(client):
     assert repair.repair() == ({}, [])
+
+
+def test_an_order_the_provider_cancelled_is_cancelled_here_too(client):
+    order_id, at_provider = old_order("cust-1", "a", {"KETTLE": 1}, 19.99, 1999)
+    provider.cancel_order(at_provider["id"])
+    done, problems = repair.repair()
+    assert problems == []
+    order = db.get_order(order_id)
+    assert (order["status"], order["charged"]) == ("cancelled", 0)
+    assert provider.get_order(at_provider["id"]).body["order"]["amount_cents"] == 0
+
+
+def test_a_cancelled_order_still_billed_is_refunded(client):
+    order_id, at_provider = old_order("cust-1", "a", {"KETTLE": 1}, 19.99, 1999)
+    db.mark_cancelled(order_id)                      # ours says cancelled, the provider was never told
+    done, problems = repair.repair()
+    assert problems == []
+    theirs = provider.get_order(at_provider["id"]).body["order"]
+    assert (theirs["status"], theirs["amount_cents"]) == ("cancelled", 0)
+
+
+def test_no_order_is_ever_deleted(client):
+    broken_week()
+    before = [order["order_id"] for order in repair.all_orders()]
+    repair.repair()
+    assert [order["order_id"] for order in repair.all_orders()] == before
+
+
+def test_the_repair_command_on_a_copy_of_the_real_data(tmp_path):
+    """Runs `python -m app.repair` twice, the way it will be run, on a copy of data/original."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for name in ("orders.db", "provider-state.json", "service.log"):
+        shutil.copy(os.path.join(root, "data", "original", name), tmp_path / name)
+    env = dict(os.environ, ORDERS_DB=str(tmp_path / "orders.db"),
+               PROVIDER_STATE=str(tmp_path / "provider-state.json"), SERVICE_LOG=str(tmp_path / "service.log"))
+
+    def run():
+        return subprocess.run([sys.executable, "-m", "app.repair"], cwd=root, env=env,
+                              capture_output=True, text=True, timeout=120)
+
+    first, second = run(), run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert "extra_provider_orders_cancelled=54" in first.stdout
+    assert "holds_released=22" in first.stdout
+    assert second.returncode == 0 and "nothing to do" in second.stdout
+    assert " repair " in (tmp_path / "service.log").read_text()
