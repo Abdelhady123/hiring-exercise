@@ -19,10 +19,11 @@ it with tests.
 | | |
 |---|---|
 | Complaints | **7 of 7 resolved**, each checked on the repaired data |
-| Service | 9 fixes, each on its own branch with its own tests |
-| Data repair | `app/repair.py`: fixes the week, safe to run twice |
-| Tests | **95 of 95 pass**, list in [TEST-CASES.md](TEST-CASES.md) |
-| Code covered by tests | **95%** (statements and branches) |
+| Service | 15 tickets, each on its own branch with its own tests |
+| Works with several workers | Yes: one order per purchase and one shared provider wait, across processes |
+| Data repair | `app/repair.py`: fixes the week, safe to run twice, safe while the service runs |
+| Tests | **125 of 125 pass**, list in [TEST-CASES.md](TEST-CASES.md) |
+| Code covered by tests | **99%** (statements and branches) |
 | Notes | [NOTES.md](NOTES.md): changes, decisions, open worries |
 
 ---
@@ -104,14 +105,27 @@ documentation says.** I called its sandbox to find out what it really does.
 | `charged` is what the customer really paid | Taken from the provider's bill |
 | Cancelling gives the money back | Always refunds, safe to repeat |
 | Credit never above 25.00 | Refused with 409, safe when two requests arrive together |
-| Two identical requests at the same moment | One order, one charge |
+| Two identical requests at the same moment | One order, one charge, even on different workers |
 | Purchase stored twice in our database | 3 found; the copies cancelled and refunded |
+
+### Found while reviewing the first round of fixes
+
+| Problem | Fix |
+|---|---|
+| The duplicate-request guard and the provider wait lived in one process's memory, so a second worker or a restart ignored them | Both are kept in the database (T11, T12) |
+| A crash after the provider billed but before we saved the order left an order nobody tracked | The purchase keeps its provider reference; a retry finds that order instead of billing again (T11) |
+| A copy of a request could slip in just after the first copy saved, and bill again | The "already saved?" check now runs under the same lock as the claim (T11, caught by the tests) |
+| A short "please wait" used up one of the 3 tries | Only real failures count (T13) |
+| A provider "invalid request" was shown to the customer as "out of stock" | It now answers 502 (T13) |
+| The repair could cancel an order being placed at that moment | It leaves purchases in progress alone (T14) |
+| If rebilling failed, the repair left `charged` showing the wrong amount | `charged` always follows the provider (T15, caught by the tests) |
 
 ---
 
 ## 3. The data repair
 
-Run it with the service stopped: `uv run python -m app.repair`
+Run it with `uv run python -m app.repair`. It can run while the service is
+taking orders: purchases being placed at that moment are left alone.
 
 It reads the files named by `ORDERS_DB`, `PROVIDER_STATE` and `SERVICE_LOG`,
 changes the provider only through its API, and does not depend on any order
@@ -120,12 +134,13 @@ nothing**.
 
 | Step | What it does | This week |
 |---|---|---|
-| 1 | Release stock that is still held | 22 holds |
+| 1 | Release stock still held (not by a purchase in progress) | 22 holds |
 | 2 | Purchase stored twice: keep the oldest, cancel and refund the rest | 3 orders |
 | 3 | Provider orders that are not ours: cancel and refund | 54 orders |
 | 4 | Work out every order's price again | 208 orders |
 | 5 | Bill each order exactly its price; set `charged` to match | 19 refunded, 218 topped up |
-| 6 | Check every rule, print anything still wrong | 0 problems |
+| 6 | Forget purchases whose request died, so they can be tried again | 0 |
+| 7 | Check every rule, print anything still wrong | 0 problems |
 
 ---
 
@@ -138,26 +153,33 @@ nothing**.
 | Refund customers told "failed" who never tried again | They believe they have no order |
 | Of a purchase stored twice, keep the oldest | Orders are cancelled, never deleted |
 | Leave credit already above 25.00 | Taking back an apology does more harm; new credit is refused |
-| Use a lock in the service, not a unique index | Old databases hold repeats and the service must still start on them |
+| Claim purchases in a separate table, not a unique index on orders | Old databases hold repeats and the service must still start on them |
+| A short wait does not use up a try (at most 5 per order) | The task says to wait and carry on; the cap stops endless waiting |
+| An invalid request answers 502, not 409 | It is our fault, not the customer's and not out of stock |
+| Keep money stored as REAL | Every value is rounded to the cent and summed in `Decimal`; migrating every database to cents is a bigger risk than the gain |
 
 ---
 
 ## 5. Quality
 
-- **95 tests, all passing**, run 3 times in a row with the same result.
+- **125 tests, all passing**, the whole suite run 3 times in a row with the same result.
 - **Every new test was run against the old code**, to prove it catches the bug.
-- **A QC pass** over the tests added 22 cases for limits and edge cases:
-  the 3-try limit, the 2 second boundary, quantity limits, unknown products,
-  the report's date range, and the repair command run twice on a copy of the
-  real data.
-- **95% of the code is covered** by tests. What is not covered is mostly
-  error handling for provider replies the sandbox never sends.
+- **Concurrency tests** (identical requests at once, the repair running while
+  orders are placed) were each repeated 5 to 15 times.
+- **Checked on the real server**: 2 worker processes, 10 identical requests at
+  once gave one order and one charge; the repair ran while it served.
+- **Two QC passes** over the tests. The first added 22 cases for limits and
+  edge cases; the second added tests for every failure path. The tests found
+  2 real bugs, both fixed (see "Found while reviewing" above).
+- **99% of the code is covered.** What is left cannot run inside the tests:
+  the "wrong Python version" exit, and the repair's start-up lines, which a
+  separate test runs as a real command.
 
 | Part | Covered |
 |---|---|
-| Prices, orders, report, database | 100% |
-| Provider client | 93% |
-| Repair | 89% (the command-line run is tested in a separate process, which is not counted) |
+| Prices, orders, report, database, provider client, API | 100% |
+| Repair | 98% (its start-up lines run in a separate process, not counted) |
+| **Total** | **99%** |
 
 The full list of test cases with results is in [TEST-CASES.md](TEST-CASES.md).
 
@@ -171,7 +193,7 @@ The full list of test cases with results is in [TEST-CASES.md](TEST-CASES.md).
 | Run the tests | `uv run pytest` |
 | List the test cases with results | `uv run python tools/test_cases.py` |
 | Start the service | `uv run uvicorn app.main:app`, then open http://127.0.0.1:8000/docs |
-| Repair the data | `uv run python -m app.repair` (stop the service first) |
+| Repair the data | `uv run python -m app.repair` |
 | Put `data/` back as it was | `uv run python tools/reset_data.py` |
 
 `data/` is left as it was received, so the repair can be run on it.
@@ -196,19 +218,23 @@ then merged into `main`. The git history shows the order.
 | T9 | Identical requests at once | `fix/concurrent-requests` |
 | T10 | Notes | `docs/notes` |
 | QC | Extra tests and the test-case list | `test/qc-coverage` |
+| T11 | One purchase across workers and crashes | `fix/shared-purchase-claims` |
+| T12 | Provider wait shared by every worker | `fix/shared-provider-wait` |
+| T13 | Short waits, invalid requests | `fix/provider-replies` |
+| T14 | Repair while the service runs | `fix/repair-while-running` |
+| T15 | Failure paths tested | `test/error-paths` |
 
 ---
 
 ## 8. Still worth watching
 
-- **One server process only.** The purchase lock and the provider wait live in
-  memory. With more workers they need shared storage.
-- **The repair needs the service stopped**, or it could release stock of an
-  order being placed.
-- **A clean-up that fails halfway** can leave a billed order behind. The repair
-  finds it later; running it regularly would be safer.
 - **Customers billed a cent or two extra** may ask why. Support should know.
-- **Money is stored as decimals in floating point.** Storing whole cents would be safer.
+- **The repair should run regularly**, not only once: if the provider is down
+  while a failed order is being undone, the repair is what finds the leftover.
+- **SQLite under heavy load.** Many workers on one SQLite file would wait on
+  each other's short write locks. A bigger shop would use a database server.
+- **A new week of data may hold new kinds of problems.** The repair's final
+  check reports anything it could not fix and exits with an error.
 
 ---
 
