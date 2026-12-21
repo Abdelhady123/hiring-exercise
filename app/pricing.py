@@ -1,6 +1,14 @@
-"""Works out what a cart costs, applying the deals in catalog.py."""
+"""Works out what a cart costs, applying the deals in catalog.py.
+
+All the sums are done in Decimal, so 4.005 really is 4.005 and rounds up to
+4.01. Prices go out as plain floats with two decimals, which the API returns.
+"""
+
+from decimal import ROUND_HALF_UP, Decimal
 
 from app.catalog import DEALS, PRODUCTS, find_deal
+
+CENT = Decimal("0.01")
 
 
 def price_cart(items):
@@ -12,27 +20,25 @@ def price_cart(items):
     """
     lines = []
     for sku, quantity in merge_quantities(items).items():
-        unit_price = PRODUCTS[sku]["price"]
+        unit_price = money(PRODUCTS[sku]["price"])
         deal = find_deal(sku)
         if deal is not None and deal["type"] == "percent_off":
             line_total = percent_off(unit_price, quantity, deal["percent"])
         elif deal is not None and deal["type"] == "multi_buy":
-            line_total = multi_buy(unit_price, quantity, deal["quantity"], deal["price"])
+            line_total = multi_buy(unit_price, quantity, deal["quantity"], money(deal["price"]))
         else:
-            line_total = round(unit_price * quantity, 2)
-        lines.append({
-            "sku": sku,
-            "quantity": quantity,
-            "unit_price": unit_price,
-            "line_total": line_total,
-        })
+            line_total = unit_price * quantity
+        lines.append({"sku": sku, "quantity": quantity, "unit_price": unit_price, "line_total": line_total})
 
     for deal in DEALS:
         if deal["type"] == "buy_get_free":
             apply_buy_get_free(lines, deal)
 
-    total = round(sum(line["line_total"] for line in lines), 2)
-    return {"lines": lines, "total": total}
+    total = sum((line["line_total"] for line in lines), Decimal(0))
+    for line in lines:
+        line["unit_price"] = as_float(line["unit_price"])
+        line["line_total"] = as_float(line["line_total"])
+    return {"lines": lines, "total": as_float(total)}
 
 
 def merge_quantities(items):
@@ -44,27 +50,37 @@ def merge_quantities(items):
 
 
 def percent_off(unit_price, quantity, percent):
-    return round(unit_price * quantity * (1 - percent / 100), 2)
+    """The discount is taken off one unit, rounded to the cent (half up), then times the quantity."""
+    one = (unit_price * (100 - Decimal(percent)) / 100).quantize(CENT, rounding=ROUND_HALF_UP)
+    return one * quantity
 
 
 def multi_buy(unit_price, quantity, deal_quantity, deal_price):
     """e.g. 3 for 3.00: full sets cost the deal price, the rest the normal price."""
-    sets = quantity // deal_quantity
-    left_over = quantity % deal_quantity
-    return round(sets * deal_price + left_over * unit_price, 2)
+    sets, left_over = divmod(quantity, deal_quantity)
+    return sets * deal_price + left_over * unit_price
 
 
 def apply_buy_get_free(lines, deal):
-    """Mix and match across the deal's products, e.g. buy 2, get 1 free."""
+    """Mix and match across the deal's products, e.g. buy 2, get 1 free.
+
+    Every group of buy + free units in the order gives `free` units free, and the
+    free ones are the cheapest units in the deal.
+    """
     in_deal = [line for line in lines if line["sku"] in deal["skus"]]
     units = sum(line["quantity"] for line in in_deal)
-    if units < deal["buy"] + deal["free"]:
-        return
+    free_units = units // (deal["buy"] + deal["free"]) * deal["free"]
+    for line in sorted(in_deal, key=lambda line: line["unit_price"]):
+        if free_units == 0:
+            break
+        free_here = min(free_units, line["quantity"])
+        line["line_total"] -= line["unit_price"] * free_here
+        free_units -= free_here
 
-    # Enough for the deal: the cheapest one is free.
-    cheapest = min(in_deal, key=unit_price_of)
-    cheapest["line_total"] = round(cheapest["line_total"] - cheapest["unit_price"] * deal["free"], 2)
+
+def money(value):
+    return Decimal(str(value)).quantize(CENT)
 
 
-def unit_price_of(line):
-    return line["unit_price"]
+def as_float(value):
+    return float(value.quantize(CENT, rounding=ROUND_HALF_UP))
