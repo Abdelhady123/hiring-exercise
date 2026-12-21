@@ -1,5 +1,7 @@
 """Creates and cancels orders."""
 
+import threading
+
 from app import db, log, pricing, provider_client
 from app.provider_client import OutOfStock, ProviderBusy, ProviderUnavailable  # noqa: F401  (main.py catches these)
 
@@ -12,8 +14,23 @@ class DifferentCart(Exception):
     """This customer already used this request_id for a different cart."""
 
 
+# One purchase (customer + request_id) is handled by one thread at a time, so
+# two copies of a request arriving together make one order. A fixed set of
+# locks keeps memory flat; two purchases sharing a lock only wait for each other.
+_purchase_locks = [threading.Lock() for _ in range(256)]
+
+
+def _lock_for(customer_id, request_id):
+    return _purchase_locks[hash((customer_id, request_id)) % len(_purchase_locks)]
+
+
 def create_order(customer_id, request_id, items):
     """Returns (order, created). created is False if the order already existed."""
+    with _lock_for(customer_id, request_id):
+        return _create_order(customer_id, request_id, items)
+
+
+def _create_order(customer_id, request_id, items):
     log.info("orders", "request", customer=customer_id, request_id=request_id,
              items=",".join("%s:%d" % (item["sku"], item["quantity"]) for item in items))
 

@@ -254,3 +254,32 @@ def test_a_cancelled_request_sent_again_returns_the_cancelled_order(client):
     assert again.status_code == 200
     assert again.json()["status"] == "cancelled"
     assert len(provider.list_orders().body["orders"]) == 1
+
+
+# --- The same request twice at the same moment -------------------------------------
+
+def test_two_identical_requests_at_once_make_one_order(client):
+    from concurrent.futures import ThreadPoolExecutor
+    provider.set_plan(["slow", "slow"])
+    with ThreadPoolExecutor(2) as pool:
+        responses = list(pool.map(lambda _: place(client, {"KETTLE": 1}), range(2)))
+    assert sorted(r.status_code for r in responses) == [200, 201]
+    assert responses[0].json()["order_id"] == responses[1].json()["order_id"]
+    assert len(provider.list_orders().body["orders"]) == 1
+
+
+def test_many_copies_at_once_charge_once(client):
+    from concurrent.futures import ThreadPoolExecutor
+    provider.set_plan(["slow"] * 8)
+    with ThreadPoolExecutor(8) as pool:
+        responses = list(pool.map(lambda _: place(client, {"GRINDER": 1}), range(8)))
+    assert sorted(r.status_code for r in responses) == [200] * 7 + [201]
+    assert sum(o["amount_cents"] for o in provider.list_orders().body["orders"]) == 3490
+
+
+def test_different_purchases_at_once_are_all_made(client):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(6) as pool:
+        responses = list(pool.map(lambda n: place(client, {"KETTLE": 1}, request_id="r%d" % n), range(6)))
+    assert [r.status_code for r in responses] == [201] * 6
+    assert len(provider.list_orders().body["orders"]) == 6
