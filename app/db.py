@@ -1,6 +1,7 @@
 """Stores orders and customer credit in a SQLite file (see config.orders_db)."""
 
 import sqlite3
+import time
 
 from app import clock, config
 
@@ -33,6 +34,16 @@ def init():
             unit_price REAL NOT NULL,
             line_total REAL NOT NULL
         );
+        -- A purchase being placed right now. It makes one request at a time per
+        -- customer + request_id, across threads, workers and restarts, and keeps
+        -- the provider reference so a retry after a crash reuses it.
+        CREATE TABLE IF NOT EXISTS purchases (
+            customer_id TEXT NOT NULL,
+            request_id  TEXT NOT NULL,
+            reference   TEXT NOT NULL,
+            claimed_at  REAL NOT NULL,              -- seconds since 1970
+            PRIMARY KEY (customer_id, request_id)
+        );
         CREATE TABLE IF NOT EXISTS credits (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             customer_id TEXT NOT NULL,
@@ -53,7 +64,7 @@ def init():
 # --- Orders ----------------------------------------------------------------------
 
 def save_order(customer_id, request_id, provider_order_id, lines, total, charged):
-    """Insert a confirmed order with its lines and return its id."""
+    """Insert a confirmed order with its lines and return its id. Ends the purchase's claim, in the same commit."""
     connection = connect()
     cursor = connection.execute(
         "INSERT INTO orders (customer_id, request_id, status, provider_order_id, total, charged, created_at)"
@@ -66,6 +77,7 @@ def save_order(customer_id, request_id, provider_order_id, lines, total, charged
             "INSERT INTO order_lines (order_id, sku, quantity, unit_price, line_total) VALUES (?, ?, ?, ?, ?)",
             (order_id, line["sku"], line["quantity"], line["unit_price"], line["line_total"]),
         )
+    connection.execute("DELETE FROM purchases WHERE customer_id = ? AND request_id = ?", (customer_id, request_id))
     connection.commit()
     connection.close()
     return order_id
@@ -141,6 +153,66 @@ def to_order(connection, row):
         "total": row["total"],
         "charged": row["charged"],
     }
+
+
+# --- Purchases in progress ------------------------------------------------------
+
+def claim_purchase(customer_id, request_id, reference, stale_after):
+    """Claim a purchase before calling the provider. Returns the reference to use, or None.
+
+    None means the purchase is being handled by another request right now, or
+    already has an order. A claim older than stale_after seconds was left by a request that
+    died: it is taken over, keeping its reference, so that an order the dead
+    request may have made is found again instead of made twice.
+    """
+    connection = connect()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        # Checked under the same lock as the claim: an order saved since the
+        # caller last looked means there is nothing left to place.
+        if connection.execute("SELECT 1 FROM orders WHERE customer_id = ? AND request_id = ?",
+                              (customer_id, request_id)).fetchone():
+            connection.rollback()
+            return None
+        row = connection.execute(
+            "SELECT reference, claimed_at FROM purchases WHERE customer_id = ? AND request_id = ?",
+            (customer_id, request_id),
+        ).fetchone()
+        now = time.time()
+        if row is None:
+            connection.execute(
+                "INSERT INTO purchases (customer_id, request_id, reference, claimed_at) VALUES (?, ?, ?, ?)",
+                (customer_id, request_id, reference, now),
+            )
+        elif now - row["claimed_at"] > stale_after:
+            reference = row["reference"]
+            connection.execute(
+                "UPDATE purchases SET claimed_at = ? WHERE customer_id = ? AND request_id = ?",
+                (now, customer_id, request_id),
+            )
+        else:
+            reference = None
+        connection.commit()
+        return reference
+    finally:
+        connection.close()
+
+
+def release_purchase(customer_id, request_id):
+    """The purchase ended without an order (refused or failed): free it for a new try."""
+    connection = connect()
+    connection.execute("DELETE FROM purchases WHERE customer_id = ? AND request_id = ?", (customer_id, request_id))
+    connection.commit()
+    connection.close()
+
+
+def purchases_in_progress(fresh_within):
+    """{reference: claimed_at} of purchases claimed in the last fresh_within seconds."""
+    connection = connect()
+    rows = connection.execute("SELECT reference, claimed_at FROM purchases WHERE claimed_at > ?",
+                              (time.time() - fresh_within,)).fetchall()
+    connection.close()
+    return {row["reference"]: row["claimed_at"] for row in rows}
 
 
 # --- Customer credit ---------------------------------------------------------------
