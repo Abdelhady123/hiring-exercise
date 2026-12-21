@@ -4,6 +4,8 @@ The provider reserves the stock, ships the order and bills the customer the
 amount we send. docs/provider-api.md describes its API.
 """
 
+import math
+import threading
 import time
 import uuid
 from decimal import ROUND_HALF_UP, Decimal
@@ -18,6 +20,50 @@ class OutOfStock(Exception):
 
 class ProviderUnavailable(Exception):
     pass
+
+
+class ProviderBusy(Exception):
+    """The provider asked us to wait longer than we will hold a customer for."""
+
+    def __init__(self, seconds):
+        super().__init__(seconds)
+        self.retry_after = max(1, math.ceil(seconds))
+
+
+# The provider's "please wait" holds for all our calls, not one request, and a
+# call made during the wait starts it again. So we remember until when we must
+# not call it, for every request this service handles.
+_wait_lock = threading.Lock()
+_blocked_until = 0.0
+
+
+def _now():
+    return time.monotonic()
+
+
+def must_wait(seconds):
+    """The provider asked us to wait this many seconds."""
+    global _blocked_until
+    with _wait_lock:
+        _blocked_until = max(_blocked_until, _now() + seconds)
+
+
+def clear_wait():
+    """Forget any wait (for tests, which start each one with a fresh provider)."""
+    global _blocked_until
+    with _wait_lock:
+        _blocked_until = 0.0
+
+
+def wait_for_provider():
+    """Return when the provider may be called. A short wait is slept off; a long one raises ProviderBusy."""
+    with _wait_lock:
+        remaining = _blocked_until - _now()
+    if remaining <= 0:
+        return
+    if remaining > config.MAX_WAIT:
+        raise ProviderBusy(remaining)
+    time.sleep(remaining)
 
 
 def to_cents(amount):
@@ -35,8 +81,17 @@ def place_order(customer_id, priced):
     items = [{"sku": line["sku"], "quantity": line["quantity"]} for line in priced["lines"]]
     amount_cents = to_cents(priced["total"])
     reference = uuid.uuid4().hex
+    try:
+        return _place(reference, customer_id, items, amount_cents)
+    except ProviderBusy as busy:
+        log.warn("provider", "busy", reference=reference, retry_after=busy.retry_after)
+        undo(reference)
+        raise
 
+
+def _place(reference, customer_id, items, amount_cents):
     for attempt in range(1, config.MAX_ATTEMPTS + 1):
+        wait_for_provider()
         log.info("provider", "create_order", attempt=attempt, reference=reference,
                  customer=customer_id, amount_cents=amount_cents)
         try:
@@ -62,8 +117,9 @@ def place_order(customer_id, priced):
             raise OutOfStock(reply.body.get("sku"))
         if reply.status == 429:
             log.warn("provider", "reply", status=429, retry_after=reply.retry_after)
-        else:
-            log.warn("provider", "reply", status=reply.status)
+            must_wait(reply.retry_after)
+            continue  # the next try waits first, or gives up at once if the wait is long
+        log.warn("provider", "reply", status=reply.status)
         time.sleep(config.RETRY_PAUSE)
 
     # We are about to tell the customer it failed, so nothing may stay live or
