@@ -6,7 +6,7 @@ into `main`.
 
 Decisions taken (see NOTES.md for the reasoning):
 
-- Orders that were under-billed are not charged extra afterwards; the shop absorbs it.
+- Orders that were under-billed are billed the missing amount (mostly one cent lost to rounding), so the provider bills the price list.
 - Credit already above 25.00 is left alone; only new credit is refused.
 - Provider orders that have no confirmed order of ours are cancelled and refunded.
 
