@@ -58,3 +58,36 @@ def test_revenue_adds_up_to_the_cent(client):
     for n in range(10):
         place(client, {"TEA-GREEN": 1, "FILTERS": 1}, request_id="r%d" % n)  # 4.01 + 1.58
     assert client.get("/reports/daily").json()["revenue"] == 55.90
+
+
+def test_credit_up_to_25_is_allowed(client):
+    client.post("/customers/cust-7/credit", json={"amount": 20, "note": "Late delivery"})
+    response = client.post("/customers/cust-7/credit", json={"amount": 5, "note": "Broken mug"})
+    assert response.status_code == 200
+    assert response.json()["credit"] == 25.00
+
+
+def test_credit_above_25_is_refused(client):
+    client.post("/customers/cust-7/credit", json={"amount": 24.99, "note": "Late delivery"})
+    response = client.post("/customers/cust-7/credit", json={"amount": 0.02, "note": "Sorry"})
+    assert response.status_code == 409
+    assert client.get("/customers/cust-7").json()["credit"] == 24.99
+
+
+def test_one_credit_above_25_is_refused(client):
+    assert client.post("/customers/cust-7/credit", json={"amount": 25.01, "note": "Big"}).status_code == 409
+    assert client.get("/customers/cust-7").json()["credit"] == 0
+
+
+def test_the_limit_is_per_customer(client):
+    client.post("/customers/cust-7/credit", json={"amount": 25, "note": "Sorry"})
+    assert client.post("/customers/cust-8/credit", json={"amount": 25, "note": "Sorry"}).status_code == 200
+
+
+def test_credit_requests_at_the_same_time_cannot_pass_the_limit(client):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(8) as pool:
+        codes = list(pool.map(lambda n: client.post("/customers/cust-9/credit",
+                                                    json={"amount": 10, "note": "n%d" % n}).status_code, range(8)))
+    assert codes.count(200) == 2
+    assert client.get("/customers/cust-9").json()["credit"] == 20.00
