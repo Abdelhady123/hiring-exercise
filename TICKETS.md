@@ -101,3 +101,40 @@ Bonus.
 ## T10 - NOTES.md  (`docs/notes`)
 
 - What was wrong, what changed, decisions, remaining worries, what was left.
+
+---
+
+## Second round: everything the first round left open
+
+## T11 - One purchase across workers and crashes  (`fix/shared-purchase-claims`)
+
+- A purchase is claimed in a `purchases` table before the provider is called;
+  copies wait for its order. The "order already saved?" check runs under the
+  same lock as the claim.
+- The claim keeps the provider reference: after a crash, a retry reuses it and
+  finds the order instead of billing again.
+- Tests: another worker's claim, a copy giving up, crash recovery, an undone
+  reference not reused, races repeated 15 times.
+
+## T12 - The provider's wait shared by every worker  (`fix/shared-provider-wait`)
+
+- The wait is one row in the database, only ever extended.
+- Tests: wait stored, a wait set by another worker respected, never shortened.
+
+## T13 - Provider replies  (`fix/provider-replies`)
+
+- A short wait no longer uses up one of the 3 tries (cap: 5 per order).
+- A 422 that is not about stock answers 502, not "out of stock".
+- Tests: every reply kind, with fake replies for those the sandbox rarely sends.
+
+## T14 - Repair while the service runs  (`fix/repair-while-running`)
+
+- Purchases in progress are left alone; dead ones are settled and forgotten.
+- Tests: in-flight hold and order untouched, dead purchase settled, the repair
+  looping while 12 orders are placed at once.
+
+## T15 - Failure paths  (`test/error-paths`)
+
+- Tests for cancel and refund failures, unfindable duplicates, and the repair
+  command's output and exit code.
+- Found and fixed: a failed rebill left `charged` out of step with the provider.

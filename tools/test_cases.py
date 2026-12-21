@@ -24,6 +24,9 @@ FILE_TITLES = {
     "test_customers_and_reports.py": "Customers, credit and the daily report",
     "test_repair.py": "The repair",
     "test_edge_cases.py": "Edge cases (QC pass)",
+    "test_purchase_claims.py": "One purchase across workers and crashes",
+    "test_provider_replies.py": "Every kind of provider reply",
+    "test_error_paths.py": "Failure paths",
 }
 FILE_ORDER = list(FILE_TITLES)
 
