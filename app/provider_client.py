@@ -21,6 +21,10 @@ class ProviderUnavailable(Exception):
     pass
 
 
+class ProviderRejected(Exception):
+    """The provider refused the request as invalid (not for stock). A fault on our side, not the customer's."""
+
+
 class ProviderBusy(Exception):
     """The provider asked us to wait longer than we will hold a customer for."""
 
@@ -82,15 +86,18 @@ def place_order(customer_id, priced, reference=None):
 
 
 def _place(reference, customer_id, items, amount_cents):
-    for attempt in range(1, config.MAX_ATTEMPTS + 1):
+    """Up to MAX_ATTEMPTS tries. A short "please wait" is waited out and does not use up a try."""
+    failed_tries = busy_replies = 0
+    while failed_tries < config.MAX_ATTEMPTS and busy_replies <= config.MAX_BUSY_REPLIES:
         wait_for_provider()
-        log.info("provider", "create_order", attempt=attempt, reference=reference,
+        log.info("provider", "create_order", attempt=failed_tries + busy_replies + 1, reference=reference,
                  customer=customer_id, amount_cents=amount_cents)
         try:
             reply = provider.create_order(reference, customer_id, items, amount_cents,
                                           timeout=config.PROVIDER_TIMEOUT)
         except provider.ProviderTimeout:
             log.warn("provider", "timeout", reference=reference)
+            failed_tries += 1
             time.sleep(config.RETRY_PAUSE)
             continue
 
@@ -110,16 +117,21 @@ def _place(reference, customer_id, items, amount_cents):
                          provider_order=existing["id"])
                 return existing
         if reply.status == 422:
-            log.info("provider", "reply", status=422, error=reply.body["error"], sku=reply.body.get("sku"))
+            error = reply.body.get("error")
+            log.info("provider", "reply", status=422, error=error, sku=reply.body.get("sku"))
             # A refused cart keeps the lines before the missing one on hold under
             # its reference (the docs say otherwise). Give that stock back.
             undo(reference)
-            raise OutOfStock(reply.body.get("sku"))
+            if error == "insufficient_stock":
+                raise OutOfStock(reply.body.get("sku"))
+            raise ProviderRejected(error)
         if reply.status == 429:
             log.warn("provider", "reply", status=429, retry_after=reply.retry_after)
             must_wait(reply.retry_after)
+            busy_replies += 1
             continue  # the next try waits first, or gives up at once if the wait is long
         log.warn("provider", "reply", status=reply.status)
+        failed_tries += 1
         time.sleep(config.RETRY_PAUSE)
 
     # We are about to tell the customer it failed, so nothing may stay live or
