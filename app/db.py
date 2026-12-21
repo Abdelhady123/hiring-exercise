@@ -44,6 +44,12 @@ def init():
             claimed_at  REAL NOT NULL,              -- seconds since 1970
             PRIMARY KEY (customer_id, request_id)
         );
+        -- Until when the provider asked us not to call it (seconds since 1970).
+        -- Shared by every worker; one row at most.
+        CREATE TABLE IF NOT EXISTS provider_wait (
+            id    INTEGER PRIMARY KEY CHECK (id = 1),
+            until REAL NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS credits (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             customer_id TEXT NOT NULL,
@@ -213,6 +219,35 @@ def purchases_in_progress(fresh_within):
                               (time.time() - fresh_within,)).fetchall()
     connection.close()
     return {row["reference"]: row["claimed_at"] for row in rows}
+
+
+# --- The provider's wait ---------------------------------------------------------
+
+def provider_wait_until():
+    """Until when (seconds since 1970) we must not call the provider; 0 if we may."""
+    connection = connect()
+    row = connection.execute("SELECT until FROM provider_wait WHERE id = 1").fetchone()
+    connection.close()
+    return row["until"] if row else 0.0
+
+
+def extend_provider_wait(until):
+    """Do not call the provider before this time (keeps the later of the two times)."""
+    connection = connect()
+    connection.execute(
+        "INSERT INTO provider_wait (id, until) VALUES (1, ?)"
+        " ON CONFLICT (id) DO UPDATE SET until = MAX(until, excluded.until)",
+        (until,),
+    )
+    connection.commit()
+    connection.close()
+
+
+def clear_provider_wait():
+    connection = connect()
+    connection.execute("DELETE FROM provider_wait")
+    connection.commit()
+    connection.close()
 
 
 # --- Customer credit ---------------------------------------------------------------

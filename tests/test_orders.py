@@ -283,3 +283,28 @@ def test_different_purchases_at_once_are_all_made(client):
         responses = list(pool.map(lambda n: place(client, {"KETTLE": 1}, request_id="r%d" % n), range(6)))
     assert [r.status_code for r in responses] == [201] * 6
     assert len(provider.list_orders().body["orders"]) == 6
+
+
+# --- The wait is shared by every worker and survives a restart ----------------------
+
+def test_the_wait_is_kept_in_the_database(client):
+    from app import db
+    provider.set_plan([("busy", 30)])
+    place(client, {"KETTLE": 1}, request_id="a")
+    assert 28 <= db.provider_wait_until() - time.time() <= 30
+
+
+def test_a_wait_set_by_another_worker_is_respected(client):
+    from app import db
+    db.extend_provider_wait(time.time() + 20)          # as another worker would after a 429
+    response = place(client, {"KETTLE": 1})
+    assert response.status_code == 503
+    assert 19 <= int(response.headers["Retry-After"]) <= 20
+    assert provider.calls() == []
+
+
+def test_a_shorter_wait_never_shortens_a_longer_one(client):
+    from app import db
+    db.extend_provider_wait(time.time() + 20)
+    db.extend_provider_wait(time.time() + 5)
+    assert db.provider_wait_until() - time.time() > 19
