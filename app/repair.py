@@ -173,13 +173,14 @@ def settle_billing(done):
                 should_bill = to_cents(order["total"])
                 if billed != should_bill:
                     reply = provider.set_amount(order["provider_order_id"], should_bill)
-                    if reply.status != 200:
+                    if reply.status == 200:
+                        log.info("repair", "rebilled", order=order["order_id"],
+                                 provider_order=order["provider_order_id"], old_cents=billed, new_cents=should_bill)
+                        done["orders_refunded" if should_bill < billed else "orders_billed_shortfall"] += 1
+                        billed = should_bill
+                    else:
+                        # Reported by check(); charged below still records what is really billed.
                         log.error("repair", "set_amount_failed", order=order["order_id"], status=reply.status)
-                        continue
-                    log.info("repair", "rebilled", order=order["order_id"], provider_order=order["provider_order_id"],
-                             old_cents=billed, new_cents=should_bill)
-                    done["orders_refunded" if should_bill < billed else "orders_billed_shortfall"] += 1
-                    billed = should_bill
 
             if cents(order["charged"]) != billed:
                 connection.execute("UPDATE orders SET charged = ? WHERE id = ?", (billed / 100, order["order_id"]))

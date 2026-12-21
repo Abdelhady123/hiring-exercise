@@ -212,15 +212,6 @@ def release_purchase(customer_id, request_id):
     connection.close()
 
 
-def purchases_in_progress(fresh_within):
-    """{reference: claimed_at} of purchases claimed in the last fresh_within seconds."""
-    connection = connect()
-    rows = connection.execute("SELECT reference, claimed_at FROM purchases WHERE claimed_at > ?",
-                              (time.time() - fresh_within,)).fetchall()
-    connection.close()
-    return {row["reference"]: row["claimed_at"] for row in rows}
-
-
 # --- The provider's wait ---------------------------------------------------------
 
 def provider_wait_until():
