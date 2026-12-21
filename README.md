@@ -17,7 +17,8 @@ The original task is kept unchanged at the end of this file, under
 | | |
 |---|---|
 | Install | `uv sync` |
-| Run the tests | `uv run pytest` (73 tests) |
+| Run the tests | `uv run pytest` (95 tests) |
+| List the test cases with results | `uv run python tools/test_cases.py` (writes [TEST-CASES.md](TEST-CASES.md)) |
 | Start the service | `uv run uvicorn app.main:app`, then open http://127.0.0.1:8000/docs |
 | Repair the data | `uv run python -m app.repair` (stop the service first) |
 | Put `data/` back as it was | `uv run python tools/reset_data.py` |
@@ -102,7 +103,7 @@ shows 71 orders.
 
 ## Tests
 
-Every fix has tests, and each new test was run against the old code to make
+Every fix has tests (95 in all, listed in [TEST-CASES.md](TEST-CASES.md)), and each new test was run against the old code to make
 sure it catches the bug. `tests/test_repair.py` builds a small week with every
 kind of problem, repairs it twice, and checks the rules hold, that the second
 run changes nothing, and that the service still works afterwards.
