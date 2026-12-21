@@ -1,8 +1,9 @@
 """Creates and cancels orders."""
 
-import threading
+import time
+import uuid
 
-from app import db, log, pricing, provider_client
+from app import config, db, log, pricing, provider_client
 from app.provider_client import OutOfStock, ProviderBusy, ProviderUnavailable  # noqa: F401  (main.py catches these)
 
 
@@ -14,37 +15,46 @@ class DifferentCart(Exception):
     """This customer already used this request_id for a different cart."""
 
 
-# One purchase (customer + request_id) is handled by one thread at a time, so
-# two copies of a request arriving together make one order. A fixed set of
-# locks keeps memory flat; two purchases sharing a lock only wait for each other.
-_purchase_locks = [threading.Lock() for _ in range(256)]
-
-
-def _lock_for(customer_id, request_id):
-    return _purchase_locks[hash((customer_id, request_id)) % len(_purchase_locks)]
-
-
 def create_order(customer_id, request_id, items):
-    """Returns (order, created). created is False if the order already existed."""
-    with _lock_for(customer_id, request_id):
-        return _create_order(customer_id, request_id, items)
+    """Returns (order, created). created is False if the order already existed.
 
-
-def _create_order(customer_id, request_id, items):
+    A purchase is claimed in the database before the provider is called, so
+    copies of one request arriving together, on any worker, make one order: the
+    later copies wait for the first one's order.
+    """
     log.info("orders", "request", customer=customer_id, request_id=request_id,
              items=",".join("%s:%d" % (item["sku"], item["quantity"]) for item in items))
+    deadline = time.time() + config.CLAIM_WAIT
+    while True:
+        existing = db.find_order(customer_id, request_id)
+        if existing is not None:
+            if not same_cart(existing, items):
+                log.info("orders", "refused", reason="different_cart", order=existing["order_id"])
+                raise DifferentCart()
+            log.info("orders", "seen_before", order=existing["order_id"])
+            return existing, False
+        reference = db.claim_purchase(customer_id, request_id, uuid.uuid4().hex, config.CLAIM_STALE)
+        if reference is not None:
+            break
+        if time.time() > deadline:
+            log.error("orders", "failed", reason="still_in_progress", customer=customer_id, request_id=request_id)
+            raise ProviderUnavailable()
+        time.sleep(0.02)
 
-    existing = db.find_order(customer_id, request_id)
-    if existing is not None:
-        if not same_cart(existing, items):
-            log.info("orders", "refused", reason="different_cart", order=existing["order_id"])
-            raise DifferentCart()
-        log.info("orders", "seen_before", order=existing["order_id"])
-        return existing, False
+    try:
+        return _create_order(customer_id, request_id, items, reference), True
+    except (OutOfStock, ProviderBusy, ProviderUnavailable):
+        # The outcome is known and nothing is left at the provider: a new try
+        # may start afresh. On any other error the claim is kept, so the next
+        # try (after CLAIM_STALE) reuses the reference and finds what was made.
+        db.release_purchase(customer_id, request_id)
+        raise
 
+
+def _create_order(customer_id, request_id, items, reference):
     priced = pricing.price_cart(items)
     try:
-        provider_order = provider_client.place_order(customer_id, priced)
+        provider_order = provider_client.place_order(customer_id, priced, reference)
     except OutOfStock as refused:
         log.info("orders", "refused", reason="out_of_stock", sku=refused)
         raise
@@ -60,7 +70,7 @@ def _create_order(customer_id, request_id, items):
     charged = provider_order["amount_cents"] / 100
     order_id = db.save_order(customer_id, request_id, provider_order["id"], priced["lines"], priced["total"], charged)
     log.info("orders", "stored", order=order_id, total=priced["total"], provider_order=provider_order["id"])
-    return db.get_order(order_id), True
+    return db.get_order(order_id)
 
 
 def cancel_order(order_id):

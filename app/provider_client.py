@@ -71,7 +71,7 @@ def to_cents(amount):
     return int((Decimal(str(amount)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
-def place_order(customer_id, priced):
+def place_order(customer_id, priced, reference=None):
     """Ask the provider to create the order, trying again if it fails. Returns the provider's order.
 
     The provider processes a request even when it times out, so every try for
@@ -80,7 +80,7 @@ def place_order(customer_id, priced):
     """
     items = [{"sku": line["sku"], "quantity": line["quantity"]} for line in priced["lines"]]
     amount_cents = to_cents(priced["total"])
-    reference = uuid.uuid4().hex
+    reference = reference or uuid.uuid4().hex
     try:
         return _place(reference, customer_id, items, amount_cents)
     except ProviderBusy as busy:
@@ -108,6 +108,11 @@ def _place(reference, customer_id, items, amount_cents):
         if reply.status == 409 and reply.body.get("error") == "duplicate_reference":
             # An earlier try of ours went through after all (it had timed out).
             existing = reply.body.get("order") or find_by_reference(reference)
+            if existing is not None and existing["status"] != "live":
+                # Left by an earlier request that was undone: it cannot be used.
+                log.warn("provider", "reply", status=409, error="duplicate_reference_cancelled",
+                         provider_order=existing["id"])
+                break
             if existing is not None:
                 log.info("provider", "reply", status=409, error="duplicate_reference",
                          provider_order=existing["id"])
