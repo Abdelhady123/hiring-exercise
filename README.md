@@ -1,5 +1,151 @@
 # Order service
 
+A small shop sells kettles, tea, coffee and mugs. This service takes the orders
+and asks a fulfilment provider to reserve the stock, ship it and bill the
+customer.
+
+During the week of 2 to 8 November the service charged customers more than
+once, priced orders wrongly, held stock it did not need and failed orders it
+could have taken. This repository fixes the service, repairs that week's data,
+and adds tests for every fix.
+
+The original task is kept unchanged at the end of this file, under
+[The original task](#the-original-task).
+
+## Quick start
+
+| | |
+|---|---|
+| Install | `uv sync` |
+| Run the tests | `uv run pytest` (73 tests) |
+| Start the service | `uv run uvicorn app.main:app`, then open http://127.0.0.1:8000/docs |
+| Repair the data | `uv run python -m app.repair` (stop the service first) |
+| Put `data/` back as it was | `uv run python tools/reset_data.py` |
+
+`data/` is left as it was received, so the repair can be run on it.
+
+## What the provider really does
+
+The provider's documentation is out of date. I called the sandbox to see what it
+really does. These four differences caused most of the complaints:
+
+| The documentation says | What the provider does |
+|---|---|
+| A request that timed out was not processed. | It was processed: the order exists and the customer is billed. |
+| Never send a reference twice. | Sending it again is safe: the reply is `duplicate_reference` with the order that already exists. |
+| An out-of-stock order reserves nothing. | The cart's lines before the missing product stay held under the reference. |
+| The wait after a 429 applies to that one request. | It applies to every call, and a call made during the wait starts it again. |
+
+## The complaints and what fixed them
+
+| # | Complaint | Cause | Fix |
+|---|---|---|---|
+| 1, 2 | Charged twice, or four times, for one order | Each retry after a timeout used a new reference, so each try became a separate paid order. | All tries for one purchase use one reference. If every try fails, whatever was left at the provider is cancelled, refunded and released before the 503. |
+| 3a | 4 bags of coffee at 24.82 instead of 24.84 | The discount was taken off the whole line. | Taken off one unit, rounded half up to the cent, then multiplied. All money maths is done in `Decimal`. |
+| 3b | A kettle billed 19.98 | The amount in cents was cut off (1998.99 became 1998). | Rounded to the nearest cent. |
+| 4 | 6 mugs, paid for 5 | Only one mug was ever free. | One free for every 3 mugs, across all sizes, cheapest first. |
+| 5 | Grinder "out of stock" while the warehouse has some | Stock stayed held by refused carts. | A refused purchase releases its reference. |
+| 6 | 31 orders failed at lunchtime | After "wait 30 seconds" the service called again at once, which kept the wait going. | The service remembers the wait for all requests. Waits of 2 seconds or less are slept off; longer ones answer 503 at once with `Retry-After`. |
+| 7 | Daily report too high | Cancelled orders were counted. | Only confirmed orders count. |
+
+Other rules from the task that were missing, now in place:
+
+- The same customer and `request_id` with a different cart is refused with 409.
+- `charged` is what the provider billed, taken from its reply.
+- Cancelling is safe to repeat and always ends with a refund.
+- Shop credit above 25.00 is refused with 409. The check is done under a database write lock.
+- Two identical requests arriving together make one order, one charge.
+
+## The repair
+
+`app/repair.py` uses the files named by `ORDERS_DB`, `PROVIDER_STATE` and
+`SERVICE_LOG`. It changes the provider only through its API. It does not depend
+on order numbers. Each step looks at the current state and acts only on what is
+still wrong, so a second run does nothing.
+
+| Step | What it does | On this week's data |
+|---|---|---|
+| 1 | Release held stock (the service is stopped, so every hold is left over) | 22 holds |
+| 2 | One purchase stored twice: keep the oldest, cancel and refund the rest | 3 orders |
+| 3 | Provider orders with no confirmed order of ours: cancel and refund | 54 orders, 35 customers |
+| 4 | Work out every order's lines and total again with the correct prices | 208 orders |
+| 5 | Bill every confirmed order exactly its total; set `charged` to what is billed | 19 refunded (135.00 in all), 218 billed the missing 2.85 |
+
+At the end it checks the rules: one live provider order per confirmed order and
+none spare, every confirmed order billed its total, `charged` matching the
+provider, nobody paying more than their orders cost, no holds. It prints anything
+still wrong and exits with an error. Each change is written to the service log.
+
+After the repair on this week's data every complaint checks out: order 1209 and
+order 1126 are each billed once, order 1017 is 24.84, order 1267 is billed
+19.99, order 1111 is 24.00, no stock is held, and the report for 3 November
+shows 71 orders.
+
+## Decisions
+
+- **Under-billed orders are billed the missing amount.** 218 orders were billed
+  slightly less than their price, 2.85 in all and mostly one cent, because the
+  amount was cut off. The task says the price list applies to old orders, and
+  finance named the 19.98 kettle as wrong, so the provider now bills the
+  correct total.
+- **Over-billed orders are refunded** the difference, so nobody pays more than
+  the price list (135.00 back to 19 orders).
+- **Customers told "failed" who never tried again are refunded.** They believe
+  they have no order, so the order is cancelled rather than shipped.
+- **Of a purchase stored twice, the oldest order is kept.** The copies are
+  cancelled, never deleted.
+- **Credit already above 25.00 is left alone.** Two customers hold 30.00 and
+  40.00. Taking back an apology is worse than being over the limit; new credit
+  for them is refused.
+- **No unique index on (customer, request_id).** Old databases hold repeats, and
+  the service must start on them. A lock in the service is used instead.
+
+## Tests
+
+Every fix has tests, and each new test was run against the old code to make
+sure it catches the bug. `tests/test_repair.py` builds a small week with every
+kind of problem, repairs it twice, and checks the rules hold, that the second
+run changes nothing, and that the service still works afterwards.
+
+## How the work was done
+
+Each fix was a ticket on its own branch, tested and merged into `main`. The list
+is in [TICKETS.md](TICKETS.md); the history shows the order.
+
+| Ticket | Branch |
+|---|---|
+| T1 Charged twice, cut-off amounts | `fix/duplicate-charges` |
+| T2 Prices | `fix/pricing` |
+| T3 Provider wait | `fix/provider-busy` |
+| T4 Held stock | `fix/stock-holds` |
+| T5 Daily report | `fix/daily-report` |
+| T6 Order rules | `fix/order-rules` |
+| T7 Credit limit | `fix/credit-limit` |
+| T8 Repair | `feature/repair` |
+| T9 Identical requests at once | `fix/concurrent-requests` |
+
+## What I would still worry about
+
+- **One process only.** The purchase lock and the provider wait live in memory.
+  With several workers or servers they need to move to shared storage, for
+  example a unique pending row in the database.
+- **The repair must run with the service stopped.** Otherwise it could release
+  the hold of a request in progress.
+- **A failed clean-up.** If the provider stops answering while a failed purchase
+  is being undone, a billed order can be left behind. The repair finds it later,
+  but running it regularly as a reconciliation would be safer.
+- **Customers billed a cent or two more.** It is the correct price, but some
+  may notice a second charge.
+- **Money is stored as floating point** in SQLite. It is converted through
+  `Decimal` at every calculation; storing cents would be better.
+- **Several short waits in a row** count against the 3 tries, so a request can
+  end in 503 after short waits.
+
+---
+
+# The original task
+
+
 A small shop sells kettles, tea, coffee and mugs. This service takes the orders.
 For each order it asks a **fulfilment provider** to reserve the stock, ship it
 and bill the customer.
