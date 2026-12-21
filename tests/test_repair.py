@@ -144,3 +144,68 @@ def test_the_repair_command_on_a_copy_of_the_real_data(tmp_path):
     assert "holds_released=22" in first.stdout
     assert second.returncode == 0 and "nothing to do" in second.stdout
     assert " repair " in (tmp_path / "service.log").read_text()
+
+
+# --- The repair can run while the service takes orders -----------------------------
+
+def claim(reference, stale=False):
+    from app import config
+    db.claim_purchase("cust-1", "req-%s" % reference, reference, config.CLAIM_STALE)
+    if stale:
+        connection = db.connect()
+        connection.execute("UPDATE purchases SET claimed_at = claimed_at - 3600 WHERE reference = ?", (reference,))
+        connection.commit()
+        connection.close()
+
+
+def test_the_hold_of_an_order_being_placed_is_left_alone(client):
+    claim("in-flight")
+    provider.create_order("in-flight", "cust-1", [{"sku": "GRINDER", "quantity": 1},
+                                                   {"sku": "TEAPOT", "quantity": 10**6}], 100)
+    done, problems = repair.repair()
+    assert problems == []
+    assert [h["reference"] for h in provider.list_holds().body["holds"]] == ["in-flight"]
+
+
+def test_the_provider_order_of_an_order_being_placed_is_left_alone(client):
+    claim("in-flight")
+    made = provider.create_order("in-flight", "cust-1", [{"sku": "KETTLE", "quantity": 1}], 1999).body["order"]
+    done, problems = repair.repair()
+    assert problems == []
+    assert provider.get_order(made["id"]).body["order"]["status"] == "live"
+
+
+def test_a_dead_purchase_is_settled_and_forgotten(client):
+    claim("dead", stale=True)
+    made = provider.create_order("dead", "cust-1", [{"sku": "KETTLE", "quantity": 1}], 1999).body["order"]
+    done, problems = repair.repair()
+    assert problems == []
+    assert done["dead_purchases_forgotten"] == 1
+    theirs = provider.get_order(made["id"]).body["order"]
+    assert (theirs["status"], theirs["amount_cents"]) == ("cancelled", 0)
+
+
+def test_repairing_while_orders_are_placed(client):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from tests.conftest import place
+    broken_week()
+    provider.set_plan(["slow"] * 12)
+    stop = threading.Event()
+
+    def keep_repairing():
+        while not stop.is_set():
+            repair.repair()
+
+    repairer = threading.Thread(target=keep_repairing)
+    repairer.start()
+    with ThreadPoolExecutor(6) as pool:
+        responses = list(pool.map(lambda n: place(client, {"KETTLE": 1, "COFFEE": 1}, customer_id="new-%d" % n,
+                                                  request_id="r"), range(12)))
+    stop.set()
+    repairer.join()
+    assert [r.status_code for r in responses] == [201] * 12
+    for response in responses:
+        theirs = provider.get_order(response.json()["provider_order_id"]).body["order"]
+        assert theirs["status"] == "live" and theirs["amount_cents"] == 2620
+    assert repair.repair()[1] == []

@@ -6,7 +6,8 @@ Run it with:
 
 It works on the database named by ORDERS_DB and the provider state named by
 PROVIDER_STATE (by default the files in data/), and writes what it does to
-SERVICE_LOG. Run it while the service is stopped.
+SERVICE_LOG. It can run while the service is taking orders: purchases being
+placed right now (claimed in the database) are left alone.
 
 Every step looks at how things are now and only acts on what is still wrong,
 so running it twice is safe: the second run finds nothing to do. Nothing here
@@ -15,7 +16,7 @@ knows about particular order numbers.
 What it puts right, in this order:
 
 1. Stock held at the provider. A hold only exists while a request is being
-   answered, so with the service stopped every hold is left over from a
+   answered, so a hold whose purchase is not in progress is left over from a
    refused order. Released.
 2. A purchase (customer + request_id) stored more than once. The oldest
    confirmed order is kept; the others are cancelled and refunded.
@@ -28,12 +29,15 @@ What it puts right, in this order:
 5. Billing. Every confirmed order is billed exactly its total: over-billing is
    paid back, and under-billing (mostly one cent lost to rounding) is billed.
    `charged` is then set to what the provider bills.
+6. Purchases whose request died (claims older than CLAIM_STALE) are
+   forgotten, so they can be tried again from the start.
 
 At the end it checks the rules and prints what it did.
 """
 
 import sqlite3
 import sys
+import time
 from collections import Counter, defaultdict
 
 import provider
@@ -50,6 +54,7 @@ def repair():
     settle_provider_orders(done)
     reprice_orders(done)
     settle_billing(done)
+    forget_dead_claims(done)
     return done, check()
 
 
@@ -67,7 +72,11 @@ def main():
 # --- 1. Held stock -----------------------------------------------------------------
 
 def release_holds(done):
-    for hold in provider.list_holds().body["holds"]:
+    holds = provider.list_holds().body["holds"]
+    _, in_progress = snapshot()                       # read after the holds: see snapshot()
+    for hold in holds:
+        if hold["reference"] in in_progress:
+            continue                                  # an order being placed right now
         provider.release(hold["reference"])
         log.info("repair", "released_hold", reference=hold["reference"],
                  items=",".join("%s:%d" % (i["sku"], i["quantity"]) for i in hold["items"]))
@@ -91,12 +100,16 @@ def cancel_repeated_purchases(done):
 # --- 3. Provider orders without a confirmed order of ours --------------------------
 
 def settle_provider_orders(done):
-    ours = {order["provider_order_id"]: order for order in all_orders()}
-    for at_provider in provider.list_orders().body["orders"]:
+    provider_orders = provider.list_orders().body["orders"]
+    orders, in_progress = snapshot()                  # read after the provider: see snapshot()
+    ours = {order["provider_order_id"]: order for order in orders}
+    for at_provider in provider_orders:
         order = ours.get(at_provider["id"])
         still_open = at_provider["status"] == "live" or at_provider["amount_cents"] != 0
 
         if order is None:
+            if at_provider["reference"] in in_progress:
+                continue                              # being placed right now; it will be stored
             if still_open:
                 provider_client.cancel_and_refund(at_provider["id"])
                 log.info("repair", "cancelled_extra_provider_order", provider_order=at_provider["id"],
@@ -176,13 +189,31 @@ def settle_billing(done):
         connection.close()
 
 
+# --- 6. Purchases whose request died ------------------------------------------------
+
+def forget_dead_claims(done):
+    """A claim older than CLAIM_STALE belongs to a request that died. Whatever it
+    left at the provider was settled in step 3, so the purchase can start afresh."""
+    connection = db.connect()
+    try:
+        removed = connection.execute("DELETE FROM purchases WHERE claimed_at <= ?",
+                                     (time.time() - config.CLAIM_STALE,)).rowcount
+        connection.commit()
+    finally:
+        connection.close()
+    if removed:
+        log.info("repair", "forgot_dead_purchases", count=removed)
+        done["dead_purchases_forgotten"] += removed
+
+
 # --- Checks --------------------------------------------------------------------------
 
 def check():
     """The rules from the README, as they stand now. Returns what is still wrong."""
     problems = []
-    orders = all_orders()
-    at_provider = {o["id"]: o for o in provider.list_orders().body["orders"]}
+    provider_orders = provider.list_orders().body["orders"]
+    orders, in_progress = snapshot()
+    at_provider = {o["id"]: o for o in provider_orders if o["reference"] not in in_progress}
     confirmed = [order for order in orders if order["status"] == "confirmed"]
 
     purchases = Counter((order["customer_id"], order["request_id"]) for order in confirmed)
@@ -216,13 +247,34 @@ def check():
     problems += ["customer %s paid %d cents for orders costing %d" % (c, billed[c], costs[c])
                  for c in billed if billed[c] > costs[c]]
 
-    holds = provider.list_holds().body["holds"]
+    holds = [h for h in provider.list_holds().body["holds"] if h["reference"] not in in_progress]
     if holds:
         problems.append("%d holds left at the provider" % len(holds))
     return problems
 
 
 # --- Helpers -----------------------------------------------------------------------
+
+def snapshot():
+    """Our orders and the references of purchases being placed right now, read together.
+
+    Read the provider first and this second: an order the service saves in
+    between is then either in our orders or still in progress, so it is never
+    mistaken for an order that is not ours. (Saving an order and ending its
+    claim happen in one commit.)
+    """
+    connection = db.connect()
+    try:
+        connection.execute("BEGIN")
+        rows = connection.execute("SELECT * FROM orders ORDER BY id").fetchall()
+        orders = [db.to_order(connection, row) for row in rows]
+        in_progress = {row["reference"] for row in connection.execute(
+            "SELECT reference FROM purchases WHERE claimed_at > ?", (time.time() - config.CLAIM_STALE,))}
+        connection.rollback()
+        return orders, in_progress
+    finally:
+        connection.close()
+
 
 def all_orders():
     connection = db.connect()
