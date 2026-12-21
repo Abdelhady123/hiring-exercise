@@ -186,3 +186,29 @@ def test_a_busy_provider_after_a_timeout_leaves_nothing_billed(client):
     assert place(client, {"KETTLE": 1}).status_code == 503
     assert all(o["status"] == "cancelled" and o["amount_cents"] == 0
                for o in provider.list_orders().body["orders"])
+
+
+# --- A refused order keeps nothing on hold (complaint 5) ----------------------------
+
+def test_a_refused_cart_holds_no_stock(client):
+    provider.reset(stock={"GRINDER": 1})
+    response = place(client, {"KETTLE": 2, "COFFEE": 1, "GRINDER": 2})
+    assert response.status_code == 409
+    assert provider.list_holds().body["holds"] == []
+    assert provider.stock("KETTLE") == 1000
+    assert provider.stock("COFFEE") == 1000
+    assert provider.stock("GRINDER") == 1
+
+
+def test_after_a_refusal_the_last_grinder_can_still_be_sold(client):
+    provider.reset(stock={"GRINDER": 1, "TEAPOT": 0})
+    assert place(client, {"GRINDER": 1, "TEAPOT": 1}, customer_id="cust-1").status_code == 409
+    assert place(client, {"GRINDER": 1}, customer_id="cust-2").status_code == 201
+
+
+def test_a_timeout_then_out_of_stock_leaves_nothing(client):
+    provider.reset(stock={"TEAPOT": 0})
+    provider.set_plan(["timeout"])
+    assert place(client, {"KETTLE": 1, "TEAPOT": 1}).status_code == 409
+    assert provider.list_holds().body["holds"] == []
+    assert [o for o in provider.list_orders().body["orders"] if o["status"] == "live"] == []
