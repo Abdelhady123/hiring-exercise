@@ -41,3 +41,20 @@ def test_the_report_for_a_day_without_orders(client):
     report = client.get("/reports/daily", params={"date": "2020-01-01"}).json()
     assert report["orders"] == 0
     assert report["revenue"] == 0
+
+
+def test_cancelled_orders_are_not_in_the_report(client):
+    place(client, {"KETTLE": 1}, request_id="a")
+    cancelled = place(client, {"GRINDER": 2, "KETTLE": 1}, request_id="b").json()
+    place(client, {"TEAPOT": 1}, request_id="c")
+    client.post("/orders/%d/cancel" % cancelled["order_id"])
+    report = client.get("/reports/daily").json()
+    assert report["orders"] == 2
+    assert report["revenue"] == 41.59
+    assert report["units_sold"] == {"KETTLE": 1, "TEAPOT": 1}
+
+
+def test_revenue_adds_up_to_the_cent(client):
+    for n in range(10):
+        place(client, {"TEA-GREEN": 1, "FILTERS": 1}, request_id="r%d" % n)  # 4.01 + 1.58
+    assert client.get("/reports/daily").json()["revenue"] == 55.90
