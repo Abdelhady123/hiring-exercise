@@ -1,7 +1,7 @@
 """Creates and cancels orders."""
 
 from app import db, log, pricing, provider_client
-from app.provider_client import OutOfStock, ProviderUnavailable  # noqa: F401  (main.py catches these)
+from app.provider_client import OutOfStock, ProviderBusy, ProviderUnavailable  # noqa: F401  (main.py catches these)
 
 
 class NoSuchOrder(Exception):
@@ -23,6 +23,10 @@ def create_order(customer_id, request_id, items):
         provider_order = provider_client.place_order(customer_id, priced)
     except OutOfStock as refused:
         log.info("orders", "refused", reason="out_of_stock", sku=refused)
+        raise
+    except ProviderBusy as busy:
+        log.error("orders", "failed", reason="provider_busy", retry_after=busy.retry_after,
+                  customer=customer_id, request_id=request_id)
         raise
     except ProviderUnavailable:
         log.error("orders", "failed", reason="provider_unavailable", customer=customer_id, request_id=request_id)

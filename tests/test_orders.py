@@ -140,3 +140,49 @@ def test_a_kettle_is_billed_1999_cents(client):
 def test_amounts_are_rounded_to_the_cent_not_cut_off(client):
     from app.provider_client import to_cents
     assert [to_cents(x) for x in (19.99, 0.29, 4.35, 1.005, 1509.62)] == [1999, 29, 435, 101, 150962]
+
+
+# --- The provider asks us to wait (complaint 6) -------------------------------------
+
+import time  # noqa: E402
+
+
+def test_a_long_wait_answers_503_with_retry_after_at_once(client):
+    provider.set_plan([("busy", 30)])
+    started = time.monotonic()
+    response = place(client, {"KETTLE": 1})
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "30"
+    assert time.monotonic() - started < 1
+    assert len(provider.calls()) == 1          # no second call inside the wait
+
+
+def test_retry_after_is_rounded_up(client):
+    provider.set_plan([("busy", 2.2)])
+    assert place(client, {"KETTLE": 1}).headers["Retry-After"] == "3"
+
+
+def test_no_calls_at_all_while_the_wait_lasts(client):
+    provider.set_plan([("busy", 30)])
+    place(client, {"KETTLE": 1}, request_id="a")
+    response = place(client, {"TEAPOT": 1}, customer_id="cust-2", request_id="b")
+    assert response.status_code == 503
+    assert 28 <= int(response.headers["Retry-After"]) <= 30
+    assert len(provider.calls()) == 1
+    assert provider.list_orders().body["orders"] == []
+
+
+def test_a_wait_of_up_to_2_seconds_is_waited_out(client):
+    provider.set_plan([("busy", 0.3)])
+    started = time.monotonic()
+    response = place(client, {"KETTLE": 1})
+    assert response.status_code == 201
+    assert time.monotonic() - started >= 0.3
+    assert [what for _, what in provider.calls()] == ["busy", "ok"]   # never "too early"
+
+
+def test_a_busy_provider_after_a_timeout_leaves_nothing_billed(client):
+    provider.set_plan(["timeout", ("busy", 30)])
+    assert place(client, {"KETTLE": 1}).status_code == 503
+    assert all(o["status"] == "cancelled" and o["amount_cents"] == 0
+               for o in provider.list_orders().body["orders"])

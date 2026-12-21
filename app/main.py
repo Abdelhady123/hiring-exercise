@@ -65,6 +65,11 @@ def create_order(request: OrderRequest, response: Response):
     except orders.OutOfStock as refused:
         log.info("api", "response", status=409, customer=request.customer_id, request_id=request.request_id)
         raise HTTPException(status_code=409, detail="Out of stock: " + str(refused))
+    except orders.ProviderBusy as busy:
+        log.info("api", "response", status=503, customer=request.customer_id, request_id=request.request_id,
+                 retry_after=busy.retry_after)
+        raise HTTPException(status_code=503, detail="The fulfilment provider is busy, try again later",
+                            headers={"Retry-After": str(busy.retry_after)})
     except orders.ProviderUnavailable:
         log.info("api", "response", status=503, customer=request.customer_id, request_id=request.request_id)
         raise HTTPException(status_code=503, detail="Could not reach the fulfilment provider")
