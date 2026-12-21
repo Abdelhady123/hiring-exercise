@@ -52,13 +52,13 @@ def init():
 
 # --- Orders ----------------------------------------------------------------------
 
-def save_order(customer_id, request_id, provider_order_id, lines, total):
+def save_order(customer_id, request_id, provider_order_id, lines, total, charged):
     """Insert a confirmed order with its lines and return its id."""
     connection = connect()
     cursor = connection.execute(
         "INSERT INTO orders (customer_id, request_id, status, provider_order_id, total, charged, created_at)"
         " VALUES (?, ?, 'confirmed', ?, ?, ?, ?)",
-        (customer_id, request_id, provider_order_id, total, total, clock.timestamp()),
+        (customer_id, request_id, provider_order_id, total, charged, clock.timestamp()),
     )
     order_id = cursor.lastrowid
     for line in lines:
@@ -114,10 +114,10 @@ def orders_on(date):
     return orders
 
 
-def mark_cancelled(order_id):
-    """The order is cancelled and the customer has their money back."""
+def mark_cancelled(order_id, charged=0):
+    """The order is cancelled; charged is what the customer is still billed for it (normally 0)."""
     connection = connect()
-    connection.execute("UPDATE orders SET status = 'cancelled', charged = 0 WHERE id = ?", (order_id,))
+    connection.execute("UPDATE orders SET status = 'cancelled', charged = ? WHERE id = ?", (charged, order_id))
     connection.commit()
     connection.close()
 

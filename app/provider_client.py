@@ -153,11 +153,23 @@ def release(reference):
 
 
 def cancel_and_refund(provider_order_id):
-    """Cancel an order at the provider (the stock goes back) and give the customer their money back."""
+    """Cancel an order at the provider (the stock goes back) and give the customer their money back.
+
+    Safe to repeat: an order that is already cancelled is only refunded, if it
+    still needs it. Returns the provider's order as it is afterwards.
+    """
     reply = provider.cancel_order(provider_order_id)
     log.info("provider", "cancel_order", provider_order=provider_order_id, status=reply.status)
-    reply = provider.set_amount(provider_order_id, 0)
-    log.info("provider", "set_amount", provider_order=provider_order_id, amount_cents=0, status=reply.status)
+    if reply.status not in (200, 409):
+        raise ProviderUnavailable("cancel_order %s: %s" % (provider_order_id, reply.status))
+    order = reply.body.get("order") or provider.get_order(provider_order_id).body["order"]
+    if order["amount_cents"] != 0:
+        reply = provider.set_amount(provider_order_id, 0)
+        log.info("provider", "set_amount", provider_order=provider_order_id, amount_cents=0, status=reply.status)
+        if reply.status != 200:
+            raise ProviderUnavailable("set_amount %s: %s" % (provider_order_id, reply.status))
+        order = reply.body["order"]
+    return order
 
 
 def stock_levels(skus):
