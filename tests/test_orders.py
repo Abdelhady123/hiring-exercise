@@ -212,3 +212,45 @@ def test_a_timeout_then_out_of_stock_leaves_nothing(client):
     assert place(client, {"KETTLE": 1, "TEAPOT": 1}).status_code == 409
     assert provider.list_holds().body["holds"] == []
     assert [o for o in provider.list_orders().body["orders"] if o["status"] == "live"] == []
+
+
+# --- Order rules --------------------------------------------------------------------
+
+def test_the_same_request_with_a_different_cart_is_refused(client):
+    place(client, {"KETTLE": 1})
+    response = place(client, {"KETTLE": 2})
+    assert response.status_code == 409
+    assert len(provider.list_orders().body["orders"]) == 1
+
+
+def test_the_same_cart_written_differently_is_the_same_request(client):
+    first = place(client, {"TEA-BLACK": 3}).json()
+    again = client.post("/orders", json={"customer_id": "cust-1", "request_id": "req-1", "items": [
+        {"sku": "TEA-BLACK", "quantity": 1}, {"sku": "TEA-BLACK", "quantity": 2}]})
+    assert again.status_code == 200
+    assert again.json()["order_id"] == first["order_id"]
+
+
+def test_charged_is_what_the_provider_billed(client):
+    order = place(client, {"KETTLE": 1, "COFFEE": 4}).json()
+    billed = provider.get_order(order["provider_order_id"]).body["order"]["amount_cents"]
+    assert billed == 4483
+    assert order["charged"] == order["total"] == 44.83
+
+
+def test_cancelling_when_the_provider_already_cancelled_still_refunds(client):
+    order = place(client, {"GRINDER": 1}).json()
+    provider.cancel_order(order["provider_order_id"])          # cancelled, but not refunded
+    cancelled = client.post("/orders/%d/cancel" % order["order_id"]).json()
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["charged"] == 0
+    assert provider.get_order(order["provider_order_id"]).body["order"]["amount_cents"] == 0
+
+
+def test_a_cancelled_request_sent_again_returns_the_cancelled_order(client):
+    order = place(client, {"KETTLE": 1}).json()
+    client.post("/orders/%d/cancel" % order["order_id"])
+    again = place(client, {"KETTLE": 1})
+    assert again.status_code == 200
+    assert again.json()["status"] == "cancelled"
+    assert len(provider.list_orders().body["orders"]) == 1
