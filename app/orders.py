@@ -4,7 +4,7 @@ import time
 import uuid
 
 from app import config, db, log, pricing, provider_client
-from app.provider_client import OutOfStock, ProviderBusy, ProviderUnavailable  # noqa: F401  (main.py catches these)
+from app.provider_client import OutOfStock, ProviderBusy, ProviderRejected, ProviderUnavailable  # noqa: F401  (main.py catches these)
 
 
 class NoSuchOrder(Exception):
@@ -43,7 +43,7 @@ def create_order(customer_id, request_id, items):
 
     try:
         return _create_order(customer_id, request_id, items, reference), True
-    except (OutOfStock, ProviderBusy, ProviderUnavailable):
+    except (OutOfStock, ProviderBusy, ProviderRejected, ProviderUnavailable):
         # The outcome is known and nothing is left at the provider: a new try
         # may start afresh. On any other error the claim is kept, so the next
         # try (after CLAIM_STALE) reuses the reference and finds what was made.
@@ -60,6 +60,10 @@ def _create_order(customer_id, request_id, items, reference):
         raise
     except ProviderBusy as busy:
         log.error("orders", "failed", reason="provider_busy", retry_after=busy.retry_after,
+                  customer=customer_id, request_id=request_id)
+        raise
+    except ProviderRejected as rejected:
+        log.error("orders", "failed", reason="provider_rejected", error=rejected,
                   customer=customer_id, request_id=request_id)
         raise
     except ProviderUnavailable:

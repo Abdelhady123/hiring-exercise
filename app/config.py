@@ -9,6 +9,7 @@ RETRY_PAUSE = 0.05      # seconds to wait before trying again
 PROVIDER_TIMEOUT = 1.0  # seconds we wait for the provider to reply
 CLAIM_STALE = 30.0      # a purchase claimed longer ago than this was left by a request that died
 CLAIM_WAIT = 15.0       # how long a second copy of a request waits for the first to finish
+MAX_BUSY_REPLIES = 5    # short "please wait" replies we wait out for one order before giving up
 MAX_WAIT = 2.0          # a "please wait" up to this long is waited out; longer ones get a 503
 
 
