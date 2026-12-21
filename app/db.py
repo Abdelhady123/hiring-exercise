@@ -144,15 +144,35 @@ def to_order(connection, row):
 
 # --- Customer credit ---------------------------------------------------------------
 
+MAX_CREDIT_CENTS = 2500  # a customer never holds more than 25.00 of shop credit
+
+
+class CreditLimit(Exception):
+    """The credit would take the customer above MAX_CREDIT_CENTS."""
+
+
 def add_credit(customer_id, amount, note):
-    """Give a customer credit to spend in the shop. Returns the new balance."""
+    """Give a customer credit to spend in the shop. Returns the new balance.
+
+    Raises CreditLimit if that would take them above 25.00. The check and the
+    insert happen under one write lock, so two at once cannot both slip through.
+    """
     connection = connect()
-    connection.execute(
-        "INSERT INTO credits (customer_id, amount, note, created_at) VALUES (?, ?, ?, ?)",
-        (customer_id, amount, note, clock.timestamp()),
-    )
-    connection.commit()
-    connection.close()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        held = connection.execute(
+            "SELECT COALESCE(SUM(amount), 0) FROM credits WHERE customer_id = ?", (customer_id,)
+        ).fetchone()[0]
+        if round(held * 100) + round(amount * 100) > MAX_CREDIT_CENTS:
+            connection.rollback()
+            raise CreditLimit()
+        connection.execute(
+            "INSERT INTO credits (customer_id, amount, note, created_at) VALUES (?, ?, ?, ?)",
+            (customer_id, amount, note, clock.timestamp()),
+        )
+        connection.commit()
+    finally:
+        connection.close()
     return credit_balance(customer_id)
 
 
