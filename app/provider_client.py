@@ -114,6 +114,9 @@ def _place(reference, customer_id, items, amount_cents):
                 return existing
         if reply.status == 422:
             log.info("provider", "reply", status=422, error=reply.body["error"], sku=reply.body.get("sku"))
+            # A refused cart keeps the lines before the missing one on hold under
+            # its reference (the docs say otherwise). Give that stock back.
+            undo(reference)
             raise OutOfStock(reply.body.get("sku"))
         if reply.status == 429:
             log.warn("provider", "reply", status=429, retry_after=reply.retry_after)
