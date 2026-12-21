@@ -5,13 +5,12 @@ amount we send. docs/provider-api.md describes its API.
 """
 
 import math
-import threading
 import time
 import uuid
 from decimal import ROUND_HALF_UP, Decimal
 
 import provider
-from app import config, log
+from app import config, db, log
 
 
 class OutOfStock(Exception):
@@ -31,34 +30,27 @@ class ProviderBusy(Exception):
 
 
 # The provider's "please wait" holds for all our calls, not one request, and a
-# call made during the wait starts it again. So we remember until when we must
-# not call it, for every request this service handles.
-_wait_lock = threading.Lock()
-_blocked_until = 0.0
-
+# call made during the wait starts it again. So the time until which we must
+# not call it is kept in the database, where every worker sees it and a
+# restart does not forget it.
 
 def _now():
-    return time.monotonic()
+    return time.time()
 
 
 def must_wait(seconds):
     """The provider asked us to wait this many seconds."""
-    global _blocked_until
-    with _wait_lock:
-        _blocked_until = max(_blocked_until, _now() + seconds)
+    db.extend_provider_wait(_now() + seconds)
 
 
 def clear_wait():
-    """Forget any wait (for tests, which start each one with a fresh provider)."""
-    global _blocked_until
-    with _wait_lock:
-        _blocked_until = 0.0
+    """Forget any wait (tests start each one with a fresh provider)."""
+    db.clear_provider_wait()
 
 
 def wait_for_provider():
     """Return when the provider may be called. A short wait is slept off; a long one raises ProviderBusy."""
-    with _wait_lock:
-        remaining = _blocked_until - _now()
+    remaining = db.provider_wait_until() - _now()
     if remaining <= 0:
         return
     if remaining > config.MAX_WAIT:
