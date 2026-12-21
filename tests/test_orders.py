@@ -84,3 +84,59 @@ def test_cancelling_twice_is_fine(client):
     order = place(client, {"GRINDER": 1}).json()
     client.post("/orders/%d/cancel" % order["order_id"])
     assert client.post("/orders/%d/cancel" % order["order_id"]).status_code == 200
+
+
+# --- Timeouts never charge twice (complaints 1 and 2) -------------------------------
+
+def live_orders():
+    return [o for o in provider.list_orders().body["orders"] if o["status"] == "live"]
+
+
+def test_a_timeout_does_not_make_a_second_order(client):
+    provider.set_plan(["timeout", "ok"])
+    order = place(client, {"KETTLE": 1, "TEA-BLACK": 2}).json()
+    assert len(provider.list_orders().body["orders"]) == 1
+    assert live_orders()[0]["id"] == order["provider_order_id"]
+    assert live_orders()[0]["amount_cents"] == 2759
+
+
+def test_two_timeouts_then_ok_is_still_one_order(client):
+    provider.set_plan(["timeout", "timeout", "ok"])
+    assert place(client, {"KETTLE": 1}).status_code == 201
+    assert len(provider.list_orders().body["orders"]) == 1
+
+
+def test_a_failed_order_leaves_nothing_live_or_billed(client):
+    provider.set_plan(["timeout", "timeout", "timeout"])
+    assert place(client, {"KETTLE": 1, "GRINDER": 1}).status_code == 503
+    assert live_orders() == []
+    assert all(o["amount_cents"] == 0 for o in provider.list_orders().body["orders"])
+    assert provider.stock("KETTLE") == 1000
+    assert provider.list_holds().body["holds"] == []
+
+
+def test_trying_again_after_a_failure_charges_once(client):
+    provider.set_plan(["timeout", "timeout", "timeout"])
+    assert place(client, {"KETTLE": 1}).status_code == 503
+    order = place(client, {"KETTLE": 1}).json()
+    assert [o["id"] for o in live_orders()] == [order["provider_order_id"]]
+    billed = sum(o["amount_cents"] for o in provider.list_orders(customer_id="cust-1").body["orders"])
+    assert billed == 1999
+
+
+def test_every_try_uses_the_same_reference(client):
+    provider.set_plan(["timeout", "timeout", "ok"])
+    place(client, {"KETTLE": 1})
+    assert len({reference for reference, _ in provider.calls()}) == 1
+
+
+# --- The amount billed (complaint 3b) ----------------------------------------------
+
+def test_a_kettle_is_billed_1999_cents(client):
+    order = place(client, {"KETTLE": 1}).json()
+    assert provider.get_order(order["provider_order_id"]).body["order"]["amount_cents"] == 1999
+
+
+def test_amounts_are_rounded_to_the_cent_not_cut_off(client):
+    from app.provider_client import to_cents
+    assert [to_cents(x) for x in (19.99, 0.29, 4.35, 1.005, 1509.62)] == [1999, 29, 435, 101, 150962]
